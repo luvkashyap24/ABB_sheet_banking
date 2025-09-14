@@ -1,0 +1,801 @@
+import os
+import sqlite3
+import pdfplumber
+import pandas as pd
+from datetime import datetime, timedelta
+from flask import Flask, request, render_template, redirect, url_for, flash, jsonify
+from werkzeug.utils import secure_filename
+import tempfile
+import re
+
+app = Flask(__name__)
+app.secret_key = os.environ.get('SESSION_SECRET', 'dev-secret-key')
+
+# Configuration
+UPLOAD_FOLDER = 'uploads'
+ALLOWED_EXTENSIONS = {'pdf'}
+DATABASE_PATH = 'bank_statements.db'
+
+# Create upload folder if it doesn't exist
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+def allowed_file(filename):
+    """Check if the uploaded file is a PDF."""
+    return '.' in filename and \
+           filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+def init_database():
+    """Initialize the SQLite database with the required schema."""
+    conn = sqlite3.connect(DATABASE_PATH)
+    cursor = conn.cursor()
+    
+    # Table for debit records (specific target dates)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS balance_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            month INTEGER NOT NULL,
+            year INTEGER NOT NULL,
+            date_checked INTEGER NOT NULL,
+            actual_date_used TEXT NOT NULL,
+            balance REAL NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    
+    # Check if credit_records table exists and has the old schema
+    cursor.execute("PRAGMA table_info(credit_records)")
+    columns = [row[1] for row in cursor.fetchall()]
+    
+    # If table exists with old schema (has date_checked column), recreate it
+    if 'date_checked' in columns and 'transaction_date' not in columns:
+        print("Migrating credit_records table to new schema...")
+        cursor.execute('DROP TABLE credit_records')
+    
+    # Table for ALL credit records (every credit entry)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS credit_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            transaction_date TEXT NOT NULL,
+            credit_amount REAL NOT NULL,
+            description TEXT,
+            month INTEGER NOT NULL,
+            year INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    
+    conn.commit()
+    conn.close()
+
+def parse_pdf_content(file_path):
+    """Parse PDF content to extract both debit and credit transaction data."""
+    debit_transactions = []
+    credit_transactions = []
+    
+    try:
+        with pdfplumber.open(file_path) as pdf:
+            for page_num, page in enumerate(pdf.pages):
+                text = page.extract_text()
+                if not text:
+                    continue
+                
+                # Extract tables if available with header awareness
+                tables = page.extract_tables()
+                if tables:
+                    for table in tables:
+                        if len(table) > 1:  # Must have header and data rows
+                            # Analyze headers to map columns
+                            header_mapping = analyze_table_headers(table[0])
+                            
+                            # Process if we can identify debit or credit columns
+                            if header_mapping.get('debit_col') is not None or header_mapping.get('credit_col') is not None:
+                                for row in table[1:]:  # Skip header row
+                                    if row and len(row) >= 2:
+                                        # Parse debit transactions
+                                        if header_mapping.get('debit_col') is not None:
+                                            parsed_debit = parse_transaction_row_with_headers(row, header_mapping, 'debit')
+                                            if parsed_debit:
+                                                debit_transactions.append(parsed_debit)
+                                        
+                                        # Parse credit transactions
+                                        if header_mapping.get('credit_col') is not None:
+                                            parsed_credit = parse_transaction_row_with_headers(row, header_mapping, 'credit')
+                                            if parsed_credit:
+                                                credit_transactions.append(parsed_credit)
+                            else:
+                                # Fallback to old method only if no header mapping found
+                                for row in table:
+                                    if row and len(row) >= 3:  # Minimum columns expected
+                                        parsed_row = parse_transaction_row(row)
+                                        if parsed_row:
+                                            debit_transactions.append(parsed_row)
+                
+                # Also try to parse from text lines as fallback
+                lines = text.split('\n')
+                for line in lines:
+                    parsed_debit = parse_transaction_line(line, 'debit')
+                    if parsed_debit:
+                        debit_transactions.append(parsed_debit)
+                    
+                    parsed_credit = parse_transaction_line(line, 'credit')
+                    if parsed_credit:
+                        credit_transactions.append(parsed_credit)
+    
+    except Exception as e:
+        print(f"Error parsing PDF: {str(e)}")
+        return {'debit': [], 'credit': []}
+    
+    # Remove duplicates and sort by date for both transaction types
+    def remove_duplicates_and_sort(transactions):
+        unique_transactions = []
+        seen = set()
+        for transaction in transactions:
+            key = (transaction['date'], transaction.get('balance', transaction.get('credit_amount', 0)))
+            if key not in seen:
+                seen.add(key)
+                unique_transactions.append(transaction)
+        return sorted(unique_transactions, key=lambda x: x['date'])
+    
+    return {
+        'debit': remove_duplicates_and_sort(debit_transactions),
+        'credit': remove_duplicates_and_sort(credit_transactions)
+    }
+
+def analyze_table_headers(header_row):
+    """Analyze table headers to map column types."""
+    header_mapping = {
+        'date_col': None,
+        'debit_col': None,
+        'credit_col': None,
+        'balance_col': None,
+        'reference_cols': []
+    }
+    
+    if not header_row:
+        return header_mapping
+    
+    for i, header in enumerate(header_row):
+        if header is None:
+            continue
+            
+        header_str = str(header).strip().upper()
+        
+        # Identify debit columns
+        if any(keyword in header_str for keyword in ['DEBIT', 'DR', 'WITHDRAWAL', 'WITHDRAW']):
+            header_mapping['debit_col'] = i
+        
+        # Identify credit columns  
+        elif any(keyword in header_str for keyword in ['CREDIT', 'CR', 'DEPOSIT']):
+            header_mapping['credit_col'] = i
+            
+        # Identify balance columns
+        elif any(keyword in header_str for keyword in ['BALANCE', 'BAL', 'CLOSING']):
+            header_mapping['balance_col'] = i
+            
+        # Identify date columns
+        elif any(keyword in header_str for keyword in ['DATE', 'TXN DATE', 'TRANSACTION DATE']):
+            header_mapping['date_col'] = i
+            
+        # Identify reference/ID columns to exclude
+        elif any(keyword in header_str for keyword in ['REF', 'REFERENCE', 'CHEQUE', 'CHQUE', 'CHQ', 'INSTRUMENT', 'UTR', 'TXN ID', 'SERIAL', 'NO.']):
+            header_mapping['reference_cols'].append(i)
+    
+    return header_mapping
+
+def parse_transaction_row_with_headers(row, header_mapping, transaction_type='debit'):
+    """Parse a table row using header mapping for accurate column identification."""
+    try:
+        # Try to find date - safely handle mapped date column or fall back to first column
+        date_col = header_mapping.get('date_col')
+        date_str = ""
+        
+        # Try mapped date column if it exists and is valid
+        if date_col is not None and 0 <= date_col < len(row) and row[date_col]:
+            date_str = str(row[date_col]).strip()
+        
+        # If mapped date column doesn't work, try first column
+        if (not date_str or not parse_date_string(date_str)) and len(row) > 0 and row[0]:
+            date_str = str(row[0]).strip()
+            
+        parsed_date = parse_date_string(date_str)
+        if not parsed_date:
+            return None
+        
+        # Look for amount in the appropriate column based on transaction type
+        amount = None
+        if transaction_type == 'debit':
+            debit_col = header_mapping.get('debit_col')
+            if debit_col is not None and debit_col < len(row) and row[debit_col]:
+                amount_str = str(row[debit_col]).strip()
+                amount = parse_balance_string(amount_str)
+        else:  # credit
+            credit_col = header_mapping.get('credit_col')
+            if credit_col is not None and credit_col < len(row) and row[credit_col]:
+                amount_str = str(row[credit_col]).strip()
+                amount = parse_balance_string(amount_str)
+        
+        if amount is None or amount <= 0:
+            return None
+        
+        # Return appropriate structure based on transaction type
+        if transaction_type == 'debit':
+            return {
+                'date': parsed_date,
+                'balance': amount,
+                'description': ' '.join([str(cell) for i, cell in enumerate(row[1:-1]) if cell and i+1 not in header_mapping.get('reference_cols', [])])
+            }
+        else:  # credit
+            return {
+                'date': parsed_date,
+                'credit_amount': amount,
+                'description': ' '.join([str(cell) for i, cell in enumerate(row[1:-1]) if cell and i+1 not in header_mapping.get('reference_cols', [])])
+            }
+    
+    except Exception:
+        return None
+
+def parse_transaction_row(row):
+    """Parse a table row to extract transaction data."""
+    try:
+        # Try to find date in first column
+        date_str = str(row[0]).strip() if row[0] else ""
+        parsed_date = parse_date_string(date_str)
+        if not parsed_date:
+            return None
+        
+        # Look for debit column (prioritize debit over balance/credit)
+        balance = None
+        balance_str = ""
+        
+        # Check each column for debit indicators, prioritizing debit columns
+        for i, cell in enumerate(row):
+            if cell is None:
+                continue
+            cell_str = str(cell).strip().upper()
+            
+            # Look for debit indicators or debit amounts
+            if any(indicator in cell_str for indicator in ['DEBIT', 'DR', 'WITHDRAWAL', 'OUT', 'WITHDRAW']):
+                balance_str = str(cell).strip()
+                balance = parse_balance_string(balance_str)
+                if balance is not None:
+                    break
+        
+        # No fallback - only use explicitly identified debit columns
+        
+        if balance is None:
+            return None
+        
+        return {
+            'date': parsed_date,
+            'balance': balance,
+            'description': ' '.join([str(cell) for cell in row[1:-1] if cell])
+        }
+    
+    except Exception:
+        return None
+
+def parse_transaction_line(line, transaction_type='debit'):
+    """Parse a text line to extract transaction data."""
+    try:
+        # Look for date patterns and balance patterns in the same line
+        date_patterns = [
+            r'\d{1,2}/\d{1,2}/\d{4}',  # MM/DD/YYYY or DD/MM/YYYY
+            r'\d{1,2}-\d{1,2}-\d{4}',  # MM-DD-YYYY or DD-MM-YYYY
+            r'\d{4}-\d{1,2}-\d{1,2}',  # YYYY-MM-DD
+            r'\d{1,2}\s+\w+\s+\d{4}',  # DD Month YYYY
+        ]
+        
+        # Find date in line
+        parsed_date = None
+        for pattern in date_patterns:
+            date_match = re.search(pattern, line)
+            if date_match:
+                parsed_date = parse_date_string(date_match.group())
+                if parsed_date:
+                    break
+        
+        if not parsed_date:
+            return None
+        
+        if transaction_type == 'debit':
+            # Prioritize debit patterns over balance patterns
+            debit_patterns = [
+                r'[Dd]ebit[:\s]*[\₹\$]?[\d,]+\.\d{2}',     # Debit: 1,234.56
+                r'[Dd][Rr][:\s]*[\₹\$]?[\d,]+\.\d{2}',     # DR: 1,234.56  
+                r'[Ww]ithdrawal[:\s]*[\₹\$]?[\d,]+\.\d{2}', # Withdrawal: 1,234.56
+                r'[\₹\$]?[\d,]+\.\d{2}[\s]*[Dd][Rr]',      # 1,234.56 DR (Debit)
+                r'[\₹\$]?[\d,]+\.\d{2}[\s]*[Dd]ebit',      # 1,234.56 Debit
+            ]
+            
+            # Skip lines that clearly indicate balance/credit without debit context
+            if re.search(r'[Bb]alance[:\s]*[\₹\$]?[\d,]+\.\d{2}', line) and 'DEBIT' not in line.upper():
+                return None
+            if re.search(r'[Cc]redit[:\s]*[\₹\$]?[\d,]+\.\d{2}', line) and 'DEBIT' not in line.upper():
+                return None
+            
+            # Find debit amount in line
+            amount = None
+            for pattern in debit_patterns:
+                amount_match = re.search(pattern, line)
+                if amount_match:
+                    # Extract just the numeric part
+                    numeric_part = re.search(r'[\₹\$]?[\d,]+\.\d{2}', amount_match.group())
+                    if numeric_part:
+                        amount = parse_balance_string(numeric_part.group())
+                        if amount is not None:
+                            break
+            
+            if amount is None:
+                return None
+            
+            return {
+                'date': parsed_date,
+                'balance': amount,
+                'description': line.strip()
+            }
+        
+        else:  # credit
+            # Prioritize credit patterns
+            credit_patterns = [
+                r'[Cc]redit[:\s]*[\₹\$]?[\d,]+\.\d{2}',     # Credit: 1,234.56
+                r'[Cc][Rr][:\s]*[\₹\$]?[\d,]+\.\d{2}',      # CR: 1,234.56  
+                r'[Dd]eposit[:\s]*[\₹\$]?[\d,]+\.\d{2}',    # Deposit: 1,234.56
+                r'[\₹\$]?[\d,]+\.\d{2}[\s]*[Cc][Rr]',       # 1,234.56 CR (Credit)
+                r'[\₹\$]?[\d,]+\.\d{2}[\s]*[Cc]redit',      # 1,234.56 Credit
+            ]
+            
+            # Skip lines that clearly indicate balance/debit without credit context
+            if re.search(r'[Bb]alance[:\s]*[\₹\$]?[\d,]+\.\d{2}', line) and 'CREDIT' not in line.upper():
+                return None
+            if re.search(r'[Dd]ebit[:\s]*[\₹\$]?[\d,]+\.\d{2}', line) and 'CREDIT' not in line.upper():
+                return None
+            
+            # Find credit amount in line
+            amount = None
+            for pattern in credit_patterns:
+                amount_match = re.search(pattern, line)
+                if amount_match:
+                    # Extract just the numeric part
+                    numeric_part = re.search(r'[\₹\$]?[\d,]+\.\d{2}', amount_match.group())
+                    if numeric_part:
+                        amount = parse_balance_string(numeric_part.group())
+                        if amount is not None:
+                            break
+            
+            if amount is None:
+                return None
+                
+            return {
+                'date': parsed_date,
+                'credit_amount': amount,
+                'description': line.strip()
+            }
+    
+    except Exception:
+        return None
+
+def parse_date_string(date_str):
+    """Parse various date formats into a datetime object."""
+    date_formats = [
+        '%m/%d/%Y', '%d/%m/%Y',  # MM/DD/YYYY, DD/MM/YYYY
+        '%m-%d-%Y', '%d-%m-%Y',  # MM-DD-YYYY, DD-MM-YYYY
+        '%Y-%m-%d',              # YYYY-MM-DD
+        '%d %B %Y', '%d %b %Y',  # DD Month YYYY, DD Mon YYYY
+    ]
+    
+    date_str = date_str.strip()
+    
+    for fmt in date_formats:
+        try:
+            return datetime.strptime(date_str, fmt).date()
+        except ValueError:
+            continue
+    
+    return None
+
+def parse_balance_string(balance_str):
+    """Parse balance string into a float value."""
+    try:
+        # Clean the string
+        balance_str = balance_str.strip()
+        
+        # Check for credit/debit indicators
+        is_negative = 'DR' in balance_str.upper() or balance_str.startswith('-')
+        
+        # Remove currency symbols and indicators
+        clean_balance = re.sub(r'[\$,\s]|[CcDdRr]+', '', balance_str)
+        clean_balance = clean_balance.replace('-', '')
+        
+        # Convert to float
+        balance = float(clean_balance)
+        
+        return -balance if is_negative else balance
+    
+    except (ValueError, AttributeError):
+        return None
+
+def get_target_dates_for_month(year, month):
+    """Get the target dates (1st, 5th, 10th, 15th, 20th, 25th) for a given month."""
+    target_days = [1, 5, 10, 15, 20, 25]
+    target_dates = []
+    
+    for day in target_days:
+        try:
+            target_date = datetime(year, month, day).date()
+            target_dates.append((day, target_date))
+        except ValueError:
+            # Handle cases where the day doesn't exist in the month (e.g., Feb 30)
+            continue
+    
+    return target_dates
+
+def find_balance_for_date(transactions, target_date):
+    """Find balance for a specific date or nearest earlier date.
+    If no earlier date available in current month, use last date from previous month."""
+    
+    # First try to find transactions up to and including the target date
+    eligible_transactions = [
+        t for t in transactions if t['date'] <= target_date
+    ]
+    
+    if not eligible_transactions:
+        return None, None
+    
+    # Get the transaction closest to (but not after) the target date
+    # If multiple transactions on same date, pick the last one
+    closest_transaction = max(eligible_transactions, key=lambda x: (x['date'], transactions.index(x)))
+    
+    # Check if the closest transaction is in the same month as target date
+    target_month = (target_date.year, target_date.month)
+    closest_month = (closest_transaction['date'].year, closest_transaction['date'].month)
+    
+    # If closest transaction is in same month, use it
+    if target_month == closest_month:
+        return closest_transaction['balance'], closest_transaction['date']
+    
+    # If closest transaction is from earlier month, check if there are any transactions in target month
+    current_month_transactions = [
+        t for t in transactions 
+        if t['date'].year == target_date.year and t['date'].month == target_date.month
+    ]
+    
+    # If there are transactions in current month but none before target date,
+    # still use the earlier month's latest transaction
+    if current_month_transactions:
+        # Check if any current month transaction is on or before target date
+        current_month_eligible = [
+            t for t in current_month_transactions if t['date'] <= target_date
+        ]
+        if current_month_eligible:
+            # Use the closest one from current month, if multiple on same date pick last one
+            current_closest = max(current_month_eligible, key=lambda x: (x['date'], transactions.index(x)))
+            return current_closest['balance'], current_closest['date']
+    
+    # Use the transaction from previous month (already found in closest_transaction)
+    return closest_transaction['balance'], closest_transaction['date']
+
+def find_credit_for_date(transactions, target_date):
+    """Find the credit amount for a specific target date using cross-month lookup logic."""
+    # If no transactions, return None
+    if not transactions:
+        return None, None
+    
+    # Filter transactions up to and including target date
+    eligible_transactions = [t for t in transactions if t['date'] <= target_date]
+    
+    if not eligible_transactions:
+        return None, None
+    
+    # Find closest transaction on or before target date
+    closest_transaction = max(eligible_transactions, key=lambda x: x['date'])
+    
+    # If multiple transactions on the same date, pick the last one in the list
+    same_date_transactions = [
+        t for t in transactions 
+        if t['date'] == closest_transaction['date']
+    ]
+    if len(same_date_transactions) > 1:
+        # Pick the last occurrence in the original list
+        last_index = -1
+        last_transaction = None
+        for i, transaction in enumerate(transactions):
+            if transaction['date'] == closest_transaction['date']:
+                if i > last_index:
+                    last_index = i
+                    last_transaction = transaction
+        if last_transaction:
+            closest_transaction = last_transaction
+    
+    # Get transactions from the same month as target date
+    current_month_transactions = [
+        t for t in transactions 
+        if t['date'].year == target_date.year and t['date'].month == target_date.month
+    ]
+    
+    # If there are transactions in current month but none before target date,
+    # still use the earlier month's latest transaction
+    if current_month_transactions:
+        # Check if any current month transaction is on or before target date
+        current_month_eligible = [
+            t for t in current_month_transactions if t['date'] <= target_date
+        ]
+        if current_month_eligible:
+            # Use the closest one from current month, if multiple on same date pick last one
+            current_closest = max(current_month_eligible, key=lambda x: (x['date'], transactions.index(x)))
+            if current_closest and 'credit_amount' in current_closest:
+                return current_closest['credit_amount'], current_closest['date']
+    
+    # Use the transaction from previous month (already found in closest_transaction)
+    if closest_transaction and 'credit_amount' in closest_transaction:
+        return closest_transaction['credit_amount'], closest_transaction['date']
+    else:
+        return None, None
+
+def process_pdf_and_store_data(file_path):
+    """Process the PDF file and store both debit and credit data in the database."""
+    # Parse the PDF
+    parsed_data = parse_pdf_content(file_path)
+    
+    if not parsed_data or (not parsed_data.get('debit') and not parsed_data.get('credit')):
+        return False, "No transaction data found in the PDF"
+    
+    debit_transactions = parsed_data.get('debit', [])
+    credit_transactions = parsed_data.get('credit', [])
+    
+    # Group debit transactions by month/year
+    debit_monthly_data = {}
+    for transaction in debit_transactions:
+        month_key = (transaction['date'].year, transaction['date'].month)
+        if month_key not in debit_monthly_data:
+            debit_monthly_data[month_key] = []
+        debit_monthly_data[month_key].append(transaction)
+    
+    # Group credit transactions by month/year
+    credit_monthly_data = {}
+    for transaction in credit_transactions:
+        month_key = (transaction['date'].year, transaction['date'].month)
+        if month_key not in credit_monthly_data:
+            credit_monthly_data[month_key] = []
+        credit_monthly_data[month_key].append(transaction)
+    
+    # Process each month for both debit and credit data
+    conn = sqlite3.connect(DATABASE_PATH)
+    cursor = conn.cursor()
+    
+    debit_records_added = 0
+    credit_records_added = 0
+    
+    try:
+        # Process debit transactions
+        for (year, month), month_transactions in debit_monthly_data.items():
+            target_dates = get_target_dates_for_month(year, month)
+            
+            for target_day, target_date in target_dates:
+                balance, actual_date = find_balance_for_date(debit_transactions, target_date)
+                
+                if balance is not None and actual_date is not None:
+                    cursor.execute('''
+                        INSERT INTO balance_records 
+                        (month, year, date_checked, actual_date_used, balance)
+                        VALUES (?, ?, ?, ?, ?)
+                    ''', (month, year, target_day, actual_date.isoformat(), balance))
+                    debit_records_added += 1
+        
+        # Process ALL credit transactions (not just target dates)
+        # First, check existing records to prevent duplicates
+        for transaction in credit_transactions:
+            if transaction.get('credit_amount') and transaction['credit_amount'] > 0:
+                # Check if this exact transaction already exists
+                cursor.execute('''
+                    SELECT COUNT(*) FROM credit_records 
+                    WHERE transaction_date = ? AND credit_amount = ? AND description = ?
+                ''', (
+                    transaction['date'].isoformat(),
+                    transaction['credit_amount'],
+                    transaction.get('description', '')
+                ))
+                
+                exists = cursor.fetchone()[0] > 0
+                
+                if not exists:
+                    cursor.execute('''
+                        INSERT INTO credit_records 
+                        (transaction_date, credit_amount, description, month, year)
+                        VALUES (?, ?, ?, ?, ?)
+                    ''', (
+                        transaction['date'].isoformat(),
+                        transaction['credit_amount'],
+                        transaction.get('description', ''),
+                        transaction['date'].month,
+                        transaction['date'].year
+                    ))
+                    credit_records_added += 1
+        
+        conn.commit()
+        return True, f"Successfully processed {debit_records_added} debit records and {credit_records_added} credit records"
+    
+    except Exception as e:
+        conn.rollback()
+        return False, f"Database error: {str(e)}"
+    
+    finally:
+        conn.close()
+
+def get_all_credit_records():
+    """Retrieve ALL credit records from the database grouped by month/year."""
+    conn = sqlite3.connect(DATABASE_PATH)
+    cursor = conn.cursor()
+    
+    try:
+        cursor.execute('''
+            SELECT transaction_date, credit_amount, description, month, year, created_at
+            FROM credit_records
+            ORDER BY year DESC, month DESC, transaction_date DESC
+        ''')
+        rows = cursor.fetchall()
+        
+        # Group by month/year
+        grouped_data = {}
+        total_credits = 0
+        
+        for row in rows:
+            transaction_date, credit_amount, description, month, year, created_at = row
+            
+            # Parse the transaction date
+            try:
+                if 'T' in transaction_date:
+                    trans_date = datetime.fromisoformat(transaction_date.replace('Z', '+00:00'))
+                else:
+                    trans_date = datetime.fromisoformat(transaction_date)
+            except:
+                # Fallback: try to parse as date string
+                trans_date = parse_date_string(transaction_date)
+                if not trans_date:
+                    trans_date = None
+            
+            month_key = f"{year}-{month:02d}"
+            month_name = datetime(year, month, 1).strftime('%B %Y')
+            
+            if month_key not in grouped_data:
+                grouped_data[month_key] = {
+                    'month_name': month_name,
+                    'year': year,
+                    'month': month,
+                    'credits': [],
+                    'total': 0
+                }
+            
+            credit_info = {
+                'date': trans_date,
+                'credit_amount': credit_amount,
+                'description': description or f"Credit transaction"
+            }
+            
+            # Add to the month's credit list
+            grouped_data[month_key]['credits'].append(credit_info)
+            grouped_data[month_key]['total'] += credit_amount
+            total_credits += credit_amount
+        
+        return grouped_data, total_credits
+        
+    finally:
+        conn.close()
+
+def get_all_balance_records():
+    """Retrieve all balance records from the database grouped by month/year."""
+    conn = sqlite3.connect(DATABASE_PATH)
+    cursor = conn.cursor()
+    
+    cursor.execute('''
+        SELECT month, year, date_checked, actual_date_used, balance
+        FROM balance_records
+        ORDER BY year, month, date_checked
+    ''')
+    
+    records = cursor.fetchall()
+    conn.close()
+    
+    # Group records by month/year
+    grouped_records = {}
+    for record in records:
+        month, year, date_checked, actual_date_used, balance = record
+        month_key = f"{year}-{month:02d}"
+        
+        if month_key not in grouped_records:
+            grouped_records[month_key] = {
+                'month': month,
+                'year': year,
+                'balances': {}
+            }
+        
+        grouped_records[month_key]['balances'][date_checked] = {
+            'actual_date': actual_date_used,
+            'balance': balance
+        }
+    
+    return grouped_records
+
+@app.route('/')
+def index():
+    """Main page with upload form."""
+    return render_template('index.html')
+
+@app.route('/upload', methods=['POST'])
+def upload_file():
+    """Handle PDF file upload and processing."""
+    if 'file' not in request.files:
+        flash('No file selected')
+        return redirect(url_for('index'))
+    
+    file = request.files['file']
+    
+    if not file.filename or file.filename == '':
+        flash('No file selected')
+        return redirect(url_for('index'))
+    
+    if not file or not allowed_file(file.filename):
+        flash('Invalid file type. Please upload a PDF file.')
+        return redirect(url_for('index'))
+    
+    try:
+        # Save file temporarily
+        filename = secure_filename(file.filename)
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_')
+        unique_filename = timestamp + filename
+        file_path = os.path.join(UPLOAD_FOLDER, unique_filename)
+        file.save(file_path)
+        
+        # Process the PDF
+        success, message = process_pdf_and_store_data(file_path)
+        
+        # Delete the uploaded file for security
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass  # File deletion failed, but continue
+        
+        if success:
+            flash(message, 'success')
+        else:
+            flash(f'Processing failed: {message}', 'error')
+        
+        return redirect(url_for('results'))
+    
+    except Exception as e:
+        flash(f'An error occurred: {str(e)}', 'error')
+        return redirect(url_for('index'))
+
+@app.route('/favicon.ico')
+def favicon():
+    return '', 204
+
+@app.route('/results')
+def results():
+    """Display the results tables for both balance and credit data."""
+    balance_records = get_all_balance_records()
+    credit_records, total_credits = get_all_credit_records()
+    return render_template('results.html', balance_records=balance_records, credit_records=credit_records, total_credits=total_credits)
+
+@app.route('/clear_data', methods=['POST'])
+def clear_data():
+    """Clear all balance and credit data from the database."""
+    try:
+        conn = sqlite3.connect(DATABASE_PATH)
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM balance_records')
+        cursor.execute('DELETE FROM credit_records')
+        conn.commit()
+        conn.close()
+        flash('All balance and credit data cleared successfully', 'success')
+    except Exception as e:
+        flash(f'Error clearing data: {str(e)}', 'error')
+    
+    return redirect(url_for('results'))
+
+if __name__ == '__main__':
+    print("\n" + "="*50)
+    print("🚀 Bank Statement PDF Processor")
+    print("Created by Lokesh")
+    print("="*50 + "\n")
+    init_database()
+    app.run(host='0.0.0.0', port=5000, debug=True)
